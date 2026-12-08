@@ -1,0 +1,12 @@
+# [ ]
+#{}
+
+fastapi
+uvicorn[standard]
+boto3
+pandas
+openpyxl
+requests
+httpx
+python-dotenv
+python-multipart

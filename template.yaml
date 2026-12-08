@@ -1,0 +1,244 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+
+Description: PLM CSV to XLSX Migration Application
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    MemorySize: 512
+    Timeout: 60
+
+Resources:
+
+  # --------------------------------
+  # 1. S3 MIGRATION BUCKET
+  # --------------------------------
+
+  MigrationBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+  # --------------------------------
+  # 2. SQS DEAD LETTER QUEUE
+  # --------------------------------
+
+  MigrationDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: plm-migration-dlq
+
+  # --------------------------------
+  # 3. MAIN SQS QUEUE
+  # --------------------------------
+
+  BatchQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: plm-migration-batch-queue
+      VisibilityTimeout: 360
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MigrationDLQ.Arn
+        maxReceiveCount: 3
+
+  # --------------------------------
+  # 4. DYNAMODB TABLE
+  # --------------------------------
+
+  MigrationStatusTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: plm-migration-status
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: migration_id
+          AttributeType: S
+        - AttributeName: record_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: migration_id
+          KeyType: HASH
+        - AttributeName: record_id
+          KeyType: RANGE
+
+  # --------------------------------
+  # 5. BATCH SPLITTER LAMBDA
+  # --------------------------------
+
+  BatchSplitterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: plm-batch-splitter
+      CodeUri: lambda_functions/batch_splitter/
+      Handler: lambda_function.lambda_handler
+      Timeout: 180
+      Environment:
+        Variables:
+          BATCH_QUEUE_URL: !Ref BatchQueue
+          TABLE_NAME: !Ref MigrationStatusTable
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref MigrationBucket
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt BatchQueue.QueueName
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MigrationStatusTable
+
+  # --------------------------------
+  # 6. BATCH WORKER LAMBDA
+  # --------------------------------
+
+  BatchWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: plm-batch-worker
+      CodeUri: lambda_functions/batch_worker/
+      Handler: lambda_function.lambda_handler
+      Timeout: 60
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref MigrationStatusTable
+          FINALIZER_FUNCTION_ARN: !GetAtt ExcelFinalizerFunction.Arn
+      Policies:
+        - SQSPollerPolicy:
+            QueueName: !GetAtt BatchQueue.QueueName
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MigrationStatusTable
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ExcelFinalizerFunction
+      Events:
+        BatchQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt BatchQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # --------------------------------
+  # 7. EXCEL FINALIZER LAMBDA
+  # --------------------------------
+
+  ExcelFinalizerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: plm-excel-finalizer
+      CodeUri: lambda_functions/excel_finalizer/
+      Handler: lambda_function.lambda_handler
+      Timeout: 300
+      MemorySize: 1024
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref MigrationStatusTable
+          OUTPUT_BUCKET: !Ref MigrationBucket
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MigrationStatusTable
+        - S3WritePolicy:
+            BucketName: !Ref MigrationBucket
+
+  # --------------------------------
+  # 8. S3 UPLOAD EVENT RULE
+  # --------------------------------
+
+  S3UploadEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Trigger Batch Splitter for uploaded CSV files
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref MigrationBucket
+          object:
+            key:
+              - prefix: input/
+      Targets:
+        - Id: BatchSplitterTarget
+          Arn: !GetAtt BatchSplitterFunction.Arn
+
+  # --------------------------------
+  # 9. ALLOW EVENTBRIDGE TO INVOKE
+  # --------------------------------
+
+  AllowEventBridgeInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt BatchSplitterFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3UploadEventRule.Arn
+
+  #--------------------------------------
+  # 10. UPLOAD URL FUNCTION
+  #--------------------------------------
+  UploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda_functions/upload_url/
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.12
+      Timeout: 30
+      MemorySize: 256
+
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref MigrationBucket
+
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref MigrationBucket
+
+      Events:
+        GenerateUploadUrl:
+          Type: Api
+          Properties:
+            Path: /upload-url
+            Method: POST
+
+Outputs:
+
+  MigrationBucketName:
+    Description: S3 migration bucket
+    Value: !Ref MigrationBucket
+
+  BatchQueueURL:
+    Description: SQS batch queue URL
+    Value: !Ref BatchQueue
+
+  MigrationTableName:
+    Description: DynamoDB migration table
+    Value: !Ref MigrationStatusTable
+
+  BatchSplitterArn:
+    Description: Batch Splitter Lambda ARN
+    Value: !GetAtt BatchSplitterFunction.Arn
+
+  BatchWorkerArn:
+    Description: Batch Worker Lambda ARN
+    Value: !GetAtt BatchWorkerFunction.Arn
+
+  ExcelFinalizerArn:
+    Description: Excel Finalizer Lambda ARN
+    Value: !GetAtt ExcelFinalizerFunction.Arn
